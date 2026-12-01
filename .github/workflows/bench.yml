@@ -1,0 +1,125 @@
+name: bench
+run-name: bench ${{ inputs.tag }}
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: run tag
+        required: true
+        default: b1
+      url:
+        description: video url
+        required: true
+permissions:
+  contents: write
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      URL: ${{ inputs.url }}
+      TAG: ${{ inputs.tag }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: chain
+        shell: bash
+        run: |
+          set -uo pipefail
+          now() { date +%s.%N; }
+          mark() { echo "T_$1 $(now)"; }
+          echo "runner_cpus=$(nproc) mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)"
+          T_JOB_START=$(now); mark JOB_START
+          mkdir -p work
+          T0=$(now)
+          sudo apt-get update -qq >/dev/null 2>&1
+          sudo apt-get install -y -qq ffmpeg aria2 >/dev/null 2>&1
+          T1=$(now); echo "T_APT $(echo "$T1 - $T0" | bc)"
+          SRC=work/src.bin
+          T0=$(now)
+          aria2c -x16 -s16 -k1M -c --max-tries=5 --retry-wait=3 --timeout=30 \
+            --lowest-speed-limit=100K --file-allocation=none --summary-interval=60 \
+            -d work -o src.bin "$URL" >/dev/null 2>&1
+          T1=$(now)
+          echo "T_DOWNLOAD $(echo "$T1 - $T0" | bc) bytes=$(stat -c %s "$SRC")"
+          ffprobe -v error -show_entries format=duration,size,bit_rate -show_entries stream=codec_name,width,height,pix_fmt,profile,level,bit_rate -of default=nw=1 "$SRC" | sed 's/^/SRC /'
+          vh() { ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 "$1" 2>/dev/null | head -n1 | tr -d '\r' || true; }
+          H="$(vh "$SRC")"
+          W="$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$SRC" 2>/dev/null | head -n1 | tr -d '\r' || true)"
+          echo "source size: ${W}x${H}"
+          QS=""
+          for pair in 144:256 240:426 360:640 480:854 720:1280 1080:1920; do
+            q="${pair%%:*}"; w="${pair##*:}"
+            if [ "$H" -ge "$q" ] || [ "$W" -ge $((w - 64)) ]; then QS="$QS $q"; fi
+          done
+          echo "qualities:$QS"
+          sf() {
+            local q="$1" w=0
+            case "$q" in 144) w=256 ;; 240) w=426 ;; 360) w=640 ;; 480) w=854 ;; 720) w=1280 ;; 1080) w=1920 ;; 1440) w=2560 ;; 2160) w=3840 ;; esac
+            if [ "$w" -gt 0 ] && [ "$W" -ge "$H" ]; then
+              if [ "$W" -le "$w" ]; then echo "scale=-2:-2"; else echo "scale=$w:-2"; fi
+            else
+              if [ "$H" -le "$q" ]; then echo "scale=-2:-2"; else echo "scale=-2:$q"; fi
+            fi
+          }
+          SRC_DUR="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$SRC" | head -n1 | cut -d. -f1)"; SRC_DUR="${SRC_DUR:-0}"
+          echo "SRC_DUR $SRC_DUR"
+          VINFO="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,pix_fmt,profile,level,bit_rate -of default=nw=1 "$SRC" 2>/dev/null)"
+          vget() { printf '%s\n' "$VINFO" | sed -n "s/^$1=//p" | head -n1; }
+          VC="$(vget codec_name)"; VP="$(vget pix_fmt)"; VPR="$(vget profile)"; VL="$(vget level)"; VB="$(vget bit_rate)"
+          case "$VB" in ''|*[!0-9]*) VB="$(ffprobe -v error -show_entries format=bit_rate -of csv=p=0 "$SRC" | head -n1)";; esac
+          case "$VB" in ''|*[!0-9]*) VB=99999999 ;; esac
+          case "$VL" in ''|*[!0-9]*) VL=99 ;; esac
+          FIT1080=0
+          if [ "$SRC_DUR" -gt 0 ] && [ $(( (VB + 128000) * SRC_DUR / 8 )) -gt 1900000000 ]; then FIT1080=1; fi
+          echo "1080path fit=$FIT1080 codec=$VC pix=$VP profile=$VPR level=$VL bitrate=$VB"
+          # ---- 1080 (same branch order as fetch.yml) ----
+          T0=$(now)
+          if [ "$FIT1080" = 0 ] && [ "$VC" = "h264" ] && [ "$VP" = "yuv420p" ] && [ "$W" -le 1920 ] && [ "$VL" -le 42 ] && [ "$VB" -le 9000000 ] && { [ "$VPR" = "High" ] || [ "$VPR" = "Main" ] || [ "$VPR" = "Baseline" ] || [ "$VPR" = "Constrained Baseline" ]; }; then
+            echo "fast path: 1080 remux"
+            ffmpeg -nostdin -loglevel error -y -i work/src.bin -map 0:v:0 -map 0:a:0? -sn -c:v copy -c:a aac -b:a 128k -movflags +faststart "work/$TAG-1080.mp4" || echo "remux failed"
+            T1=$(now); echo "T_CONVERT_1080 $(echo "$T1 - $T0" | bc) mode=remux bytes=$(stat -c %s "work/$TAG-1080.mp4" 2>/dev/null || echo 0)"
+          else
+            BR=$(( (1850000000 * 8 / SRC_DUR) - 160000 )); [ "$BR" -ge 300000 ] || BR=300000; [ "$BR" -le 8000000 ] || BR=8000000
+            ffmpeg -nostdin -loglevel error -y -i work/src.bin -vf "$(sf 1080)" -c:v libx264 -preset veryfast -b:v "$BR" -maxrate "$BR" -bufsize "$((BR*2))" -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart "work/$TAG-1080.mp4" || echo "1080 encode failed"
+            T1=$(now); echo "T_CONVERT_1080 $(echo "$T1 - $T0" | bc) mode=encode br=$BR bytes=$(stat -c %s "work/$TAG-1080.mp4" 2>/dev/null || echo 0)"
+          fi
+          # ---- small qualities, single decode (same as fetch.yml fast path) ----
+          SMALL=""; for q in $QS; do case "$q" in 144|240|360|480|720) SMALL="$SMALL $q" ;; esac; done
+          NS=$(echo $SMALL | wc -w)
+          T0=$(now)
+          if [ "$NS" -ge 2 ]; then
+            FC="[0:v:0]split=$NS"; i=0; for q in $SMALL; do FC="$FC[s$i]"; i=$((i+1)); done
+            i=0; ARGS=(); for q in $SMALL; do FC="$FC;[s$i]$(sf "$q")[v$i]"; ARGS+=(-map "[v$i]" -map 0:a:0? -sn -c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart "work/$TAG-$q.mp4"); i=$((i+1)); done
+            echo "single decode for:$SMALL"
+            ffmpeg -nostdin -loglevel error -y -i work/src.bin -filter_complex "$FC" "${ARGS[@]}" || echo "single-pass failed"
+            T1=$(now); echo "T_CONVERT_SMALL $(echo "$T1 - $T0" | bc) q=[$SMALL]"
+          fi
+          for q in $SMALL; do echo "OUT $q bytes=$(stat -c %s "work/$TAG-$q.mp4" 2>/dev/null || echo 0)"; done
+          rm -f work/src.bin
+          mark CONVERT_DONE
+          # ---- encrypt (same as fetch.yml enc_one, timed) ----
+          cd work
+          shopt -s nullglob
+          files=( *.mp4 )
+          K="$(openssl rand -hex 32)"
+          hm() { python3 -c 'import hmac,hashlib,sys; print(hmac.new(bytes.fromhex(sys.argv[1]), sys.argv[2].encode(), hashlib.sha256).hexdigest())' "$K" "$1"; }
+          for f in "${files[@]}"; do
+            n="${f%.mp4}"; fk="$(hm "k|$n")"; iv="$(hm "i|$n" | cut -c1-32)"
+            T0=$(now); openssl enc -aes-256-ctr -K "$fk" -iv "$iv" -in "$f" -out "$n.flk"; T1=$(now)
+            T2=$(now); openssl enc -d -aes-256-ctr -K "$fk" -iv "$iv" -in "$n.flk" | cmp -s - "$f"; VRC=$?; T3=$(now)
+            echo "T_ENCRYPT $n enc=$(echo "$T1 - $T0" | bc) verify=$(echo "$T3 - $T2" | bc) rc=$VRC bytes=$(stat -c %s "$n.flk")"
+            rm -f "$f"
+          done
+          mark ENCRYPT_DONE
+          # ---- upload to a GitHub release (same class of mirror as MIRROR_REPOS) ----
+          RT="bench-$TAG"
+          gh release create "$RT" -R "$REPO" -t "$RT" -n bench >/dev/null 2>&1 || true
+          for f in ./*.flk; do
+            T0=$(now); gh release upload "$RT" "$f" -R "$REPO" --clobber >/dev/null 2>&1; T1=$(now)
+            echo "T_UPLOAD $(basename "$f") $(echo "$T1 - $T0" | bc) bytes=$(stat -c %s "$f")"
+          done
+          mark UPLOAD_DONE
+          T_END=$(now)
+          echo "T_TOTAL $(echo "$T_END - $T_JOB_START" | bc)"
